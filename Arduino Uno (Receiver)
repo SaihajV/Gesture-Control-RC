@@ -1,0 +1,579 @@
+/*
+ * ============================================================================
+ * HAND GESTURE CAR - RECEIVER (Arduino Uno) - FINAL VERSION
+ * ============================================================================
+ * Features:
+ * - Advanced PWM motor control with smooth transitions
+ * - Motor trim/calibration for straight driving
+ * - Failsafe with multiple safety levels
+ * - Performance monitoring
+ * - Battery voltage monitoring
+ * - Command filtering and validation
+ * ============================================================================
+ */
+
+#include <SPI.h>
+#include <nRF24L01.h>
+#include <RF24.h>
+#include <avr/wdt.h>  // Watchdog timer
+
+// ============================================================================
+// PIN DEFINITIONS
+// ============================================================================
+#define CE_PIN 9
+#define CSN_PIN 10
+#define MOTOR_LEFT_IN1 2
+#define MOTOR_LEFT_IN2 3
+#define MOTOR_RIGHT_IN1 4
+#define MOTOR_RIGHT_IN2 5
+#define MOTOR_LEFT_PWM 6   // ENA
+#define MOTOR_RIGHT_PWM 7  // ENB
+#define STATUS_LED 8
+#define BATTERY_PIN A0
+
+// ============================================================================
+// MOTOR CONFIGURATION
+// ============================================================================
+// Speed settings (0-255)
+#define SPEED_MAX 255
+#define SPEED_HIGH 220
+#define SPEED_MEDIUM 180
+#define SPEED_LOW 140
+#define SPEED_TURN 200
+#define SPEED_PIVOT 170
+#define SPEED_MIN 80
+
+// Acceleration/Deceleration rates
+#define ACCEL_RATE_FAST 20
+#define ACCEL_RATE_NORMAL 15
+#define ACCEL_RATE_SLOW 10
+#define DECEL_RATE 25
+
+// Motor trim adjustment (compensate for motor differences)
+// Positive = left motor stronger, Negative = right motor stronger
+#define MOTOR_TRIM 0  // Range: -50 to +50
+
+// ============================================================================
+// SAFETY CONFIGURATION
+// ============================================================================
+#define SIGNAL_TIMEOUT_STOP 1000     // Stop motors after 1 second
+#define SIGNAL_TIMEOUT_WARNING 500    // Warning after 500ms
+#define MIN_VALID_PACKETS 3           // Require N valid packets before moving
+#define BATTERY_MIN_VOLTAGE 6.0       // Minimum battery voltage
+
+// ============================================================================
+// DATA STRUCTURES
+// ============================================================================
+struct Data_Package {
+  byte forward;
+  byte backward;
+  byte left;
+  byte right;
+  byte speed;
+  byte emergency;
+  byte mode;
+  byte batteryLevel;
+};
+
+enum MotorDirection {
+  DIR_FORWARD,
+  DIR_BACKWARD,
+  DIR_FORWARD_LEFT,
+  DIR_FORWARD_RIGHT,
+  DIR_BACKWARD_LEFT,
+  DIR_BACKWARD_RIGHT,
+  DIR_ROTATE_LEFT,
+  DIR_ROTATE_RIGHT,
+  DIR_STOP
+};
+
+// ============================================================================
+// GLOBAL VARIABLES
+// ============================================================================
+RF24 radio(CE_PIN, CSN_PIN);
+const byte address[6] = "00001";
+Data_Package data;
+
+// Motor control
+int currentLeftSpeed = 0;
+int currentRightSpeed = 0;
+int targetLeftSpeed = 0;
+int targetRightSpeed = 0;
+byte accelerationRate = ACCEL_RATE_NORMAL;
+
+// Safety and status
+unsigned long lastReceiveTime = 0;
+unsigned long lastValidPacketTime = 0;
+unsigned long lastStatusPrint = 0;
+unsigned long lastBatteryCheck = 0;
+bool motorsStopped = true;
+bool safetyMode = false;
+int validPacketCount = 0;
+int totalPacketCount = 0;
+int consecutiveFailures = 0;
+
+// Battery monitoring
+float batteryVoltage = 0;
+byte remoteBatteryPercent = 100;
+
+// Performance metrics
+unsigned long loopCount = 0;
+unsigned long lastMetricsPrint = 0;
+
+// Command validation
+byte lastCommand[4] = {0, 0, 0, 0};  // Store last valid command
+byte commandStability = 0;
+
+// ============================================================================
+// SETUP
+// ============================================================================
+void setup() {
+  wdt_disable();
+  
+  Serial.begin(115200);
+  printBanner();
+  
+  // Initialize pins
+  pinMode(MOTOR_LEFT_IN1, OUTPUT);
+  pinMode(MOTOR_LEFT_IN2, OUTPUT);
+  pinMode(MOTOR_RIGHT_IN1, OUTPUT);
+  pinMode(MOTOR_RIGHT_IN2, OUTPUT);
+  pinMode(MOTOR_LEFT_PWM, OUTPUT);
+  pinMode(MOTOR_RIGHT_PWM, OUTPUT);
+  pinMode(STATUS_LED, OUTPUT);
+  pinMode(BATTERY_PIN, INPUT);
+  
+  // Safety first - ensure motors stopped
+  stopMotorsImmediate();
+  
+  // Initialize radio
+  Serial.println(F("Initializing nRF24L01..."));
+  if (!initRadio()) {
+    Serial.println(F("nRF24L01 FAILED!"));
+    errorBlink();
+  }
+  Serial.println(F("nRF24L01 OK"));
+  
+  // Check battery
+  checkBattery();
+  
+  // Enable watchdog (8 second timeout)
+  wdt_enable(WDTO_8S);
+  
+  Serial.println(F("========================================"));
+  Serial.println(F("System Ready - Waiting for commands..."));
+  Serial.println(F("========================================"));
+  
+  successBlink();
+  resetData();
+}
+
+// ============================================================================
+// MAIN LOOP
+// ============================================================================
+void loop() {
+  wdt_reset();
+  unsigned long currentTime = millis();
+  
+  // Check battery periodically
+  if (currentTime - lastBatteryCheck > 5000) {
+    checkBattery();
+    lastBatteryCheck = currentTime;
+  }
+  
+  // Check for incoming data
+  if (radio.available()) {
+    Data_Package receivedData;
+    radio.read(&receivedData, sizeof(Data_Package));
+    
+    // Validate packet
+    if (isValidPacket(receivedData)) {
+      data = receivedData;
+      lastReceiveTime = currentTime;
+      lastValidPacketTime = currentTime;
+      validPacketCount++;
+      consecutiveFailures = 0;
+      
+      digitalWrite(STATUS_LED, HIGH);
+      
+      // Handle emergency stop
+      if (data.emergency) {
+        stopMotorsImmediate();
+        Serial.println(F("⚠ EMERGENCY STOP!"));
+        safetyMode = true;
+      } 
+      // Wait for minimum valid packets before allowing movement
+      else if (validPacketCount >= MIN_VALID_PACKETS) {
+        safetyMode = false;
+        processCommands();
+      } else {
+        Serial.print(F("Warming up... "));
+        Serial.print(validPacketCount);
+        Serial.print(F("/"));
+        Serial.println(MIN_VALID_PACKETS);
+      }
+      
+      remoteBatteryPercent = data.batteryLevel;
+    } else {
+      consecutiveFailures++;
+    }
+    
+    totalPacketCount++;
+  }
+  
+  // Safety timeouts
+  unsigned long timeSinceLastPacket = currentTime - lastReceiveTime;
+  
+  if (timeSinceLastPacket > SIGNAL_TIMEOUT_STOP) {
+    if (!motorsStopped) {
+      stopMotorsImmediate();
+      Serial.println(F("⚠ SIGNAL LOST - MOTORS STOPPED"));
+      digitalWrite(STATUS_LED, LOW);
+      validPacketCount = 0;  // Reset validation counter
+    }
+  } else if (timeSinceLastPacket > SIGNAL_TIMEOUT_WARNING) {
+    // Blink LED as warning
+    if ((currentTime / 200) % 2) {
+      digitalWrite(STATUS_LED, HIGH);
+    } else {
+      digitalWrite(STATUS_LED, LOW);
+    }
+  }
+  
+  // Smooth speed transitions
+  updateMotorSpeeds();
+  
+  // Status printing
+  if (currentTime - lastStatusPrint > 500) {
+    printStatus();
+    lastStatusPrint = currentTime;
+  }
+  
+  loopCount++;
+  
+  // Performance metrics
+  if (currentTime - lastMetricsPrint > 10000) {
+    printMetrics();
+    lastMetricsPrint = currentTime;
+  }
+  
+  delay(8);  // ~125Hz loop rate
+}
+
+// ============================================================================
+// RADIO FUNCTIONS
+// ============================================================================
+bool initRadio() {
+  if (!radio.begin()) return false;
+  
+  radio.openReadingPipe(0, address);
+  radio.setPALevel(RF24_PA_MAX);
+  radio.setDataRate(RF24_250KBPS);
+  radio.setChannel(108);
+  radio.enableDynamicPayloads();
+  radio.startListening();
+  
+  return radio.isChipConnected();
+}
+
+bool isValidPacket(Data_Package &packet) {
+  // Basic validation checks
+  if (packet.speed > 255) return false;
+  if (packet.mode > 2) return false;
+  if (packet.batteryLevel > 100) return false;
+  
+  // Check for impossible command combinations
+  if (packet.forward && packet.backward) return false;
+  if (packet.left && packet.right) return false;
+  
+  return true;
+}
+
+// ============================================================================
+// MOTOR CONTROL
+// ============================================================================
+void processCommands() {
+  if (safetyMode) {
+    targetLeftSpeed = 0;
+    targetRightSpeed = 0;
+    return;
+  }
+  
+  motorsStopped = false;
+  
+  // Adjust acceleration based on control mode
+  switch (data.mode) {
+    case 0: accelerationRate = ACCEL_RATE_SLOW; break;
+    case 1: accelerationRate = ACCEL_RATE_NORMAL; break;
+    case 2: accelerationRate = ACCEL_RATE_FAST; break;
+  }
+  
+  // Process movement commands
+  if (data.forward && !data.backward) {
+    handleForward();
+  } 
+  else if (data.backward && !data.forward) {
+    handleBackward();
+  } 
+  else if (data.left && !data.right) {
+    handleRotateLeft();
+  } 
+  else if (data.right && !data.left) {
+    handleRotateRight();
+  } 
+  else {
+    handleStop();
+  }
+  
+  // Apply motor trim for straight driving
+  applyMotorTrim();
+}
+
+void handleForward() {
+  if (data.left) {
+    targetLeftSpeed = SPEED_TURN - 40;
+    targetRightSpeed = min(data.speed, SPEED_MAX);
+    setMotorDirection(DIR_FORWARD_LEFT);
+  } 
+  else if (data.right) {
+    targetLeftSpeed = min(data.speed, SPEED_MAX);
+    targetRightSpeed = SPEED_TURN - 40;
+    setMotorDirection(DIR_FORWARD_RIGHT);
+  } 
+  else {
+    targetLeftSpeed = min(data.speed, SPEED_MAX);
+    targetRightSpeed = min(data.speed, SPEED_MAX);
+    setMotorDirection(DIR_FORWARD);
+  }
+}
+
+void handleBackward() {
+  if (data.left) {
+    targetLeftSpeed = SPEED_TURN - 40;
+    targetRightSpeed = min(data.speed, SPEED_MAX);
+    setMotorDirection(DIR_BACKWARD_LEFT);
+  } 
+  else if (data.right) {
+    targetLeftSpeed = min(data.speed, SPEED_MAX);
+    targetRightSpeed = SPEED_TURN - 40;
+    setMotorDirection(DIR_BACKWARD_RIGHT);
+  } 
+  else {
+    targetLeftSpeed = min(data.speed, SPEED_MAX);
+    targetRightSpeed = min(data.speed, SPEED_MAX);
+    setMotorDirection(DIR_BACKWARD);
+  }
+}
+
+void handleRotateLeft() {
+  targetLeftSpeed = SPEED_PIVOT;
+  targetRightSpeed = SPEED_PIVOT;
+  setMotorDirection(DIR_ROTATE_LEFT);
+}
+
+void handleRotateRight() {
+  targetLeftSpeed = SPEED_PIVOT;
+  targetRightSpeed = SPEED_PIVOT;
+  setMotorDirection(DIR_ROTATE_RIGHT);
+}
+
+void handleStop() {
+  targetLeftSpeed = 0;
+  targetRightSpeed = 0;
+}
+
+void setMotorDirection(MotorDirection dir) {
+  switch (dir) {
+    case DIR_FORWARD:
+    case DIR_FORWARD_LEFT:
+    case DIR_FORWARD_RIGHT:
+      digitalWrite(MOTOR_LEFT_IN1, HIGH);
+      digitalWrite(MOTOR_LEFT_IN2, LOW);
+      digitalWrite(MOTOR_RIGHT_IN1, HIGH);
+      digitalWrite(MOTOR_RIGHT_IN2, LOW);
+      break;
+      
+    case DIR_BACKWARD:
+    case DIR_BACKWARD_LEFT:
+    case DIR_BACKWARD_RIGHT:
+      digitalWrite(MOTOR_LEFT_IN1, LOW);
+      digitalWrite(MOTOR_LEFT_IN2, HIGH);
+      digitalWrite(MOTOR_RIGHT_IN1, LOW);
+      digitalWrite(MOTOR_RIGHT_IN2, HIGH);
+      break;
+      
+    case DIR_ROTATE_LEFT:
+      digitalWrite(MOTOR_LEFT_IN1, LOW);
+      digitalWrite(MOTOR_LEFT_IN2, HIGH);
+      digitalWrite(MOTOR_RIGHT_IN1, HIGH);
+      digitalWrite(MOTOR_RIGHT_IN2, LOW);
+      break;
+      
+    case DIR_ROTATE_RIGHT:
+      digitalWrite(MOTOR_LEFT_IN1, HIGH);
+      digitalWrite(MOTOR_LEFT_IN2, LOW);
+      digitalWrite(MOTOR_RIGHT_IN1, LOW);
+      digitalWrite(MOTOR_RIGHT_IN2, HIGH);
+      break;
+      
+    case DIR_STOP:
+      digitalWrite(MOTOR_LEFT_IN1, LOW);
+      digitalWrite(MOTOR_LEFT_IN2, LOW);
+      digitalWrite(MOTOR_RIGHT_IN1, LOW);
+      digitalWrite(MOTOR_RIGHT_IN2, LOW);
+      break;
+  }
+}
+
+void updateMotorSpeeds() {
+  // Left motor acceleration/deceleration
+  if (currentLeftSpeed < targetLeftSpeed) {
+    currentLeftSpeed += accelerationRate;
+    if (currentLeftSpeed > targetLeftSpeed) {
+      currentLeftSpeed = targetLeftSpeed;
+    }
+  } 
+  else if (currentLeftSpeed > targetLeftSpeed) {
+    currentLeftSpeed -= DECEL_RATE;
+    if (currentLeftSpeed < targetLeftSpeed) {
+      currentLeftSpeed = targetLeftSpeed;
+    }
+  }
+  
+  // Right motor acceleration/deceleration
+  if (currentRightSpeed < targetRightSpeed) {
+    currentRightSpeed += accelerationRate;
+    if (currentRightSpeed > targetRightSpeed) {
+      currentRightSpeed = targetRightSpeed;
+    }
+  } 
+  else if (currentRightSpeed > targetRightSpeed) {
+    currentRightSpeed -= DECEL_RATE;
+    if (currentRightSpeed < targetRightSpeed) {
+      currentRightSpeed = targetRightSpeed;
+    }
+  }
+  
+  // Apply minimum speed threshold
+  int leftPWM = (currentLeftSpeed < SPEED_MIN && currentLeftSpeed > 0) ? SPEED_MIN : currentLeftSpeed;
+  int rightPWM = (currentRightSpeed < SPEED_MIN && currentRightSpeed > 0) ? SPEED_MIN : currentRightSpeed;
+  
+  // Write PWM values
+  analogWrite(MOTOR_LEFT_PWM, leftPWM);
+  analogWrite(MOTOR_RIGHT_PWM, rightPWM);
+}
+
+void applyMotorTrim() {
+  // Adjust for motor differences (only during straight movement)
+  if (!data.left && !data.right) {
+    if (MOTOR_TRIM > 0) {
+      targetRightSpeed = constrain(targetRightSpeed + MOTOR_TRIM, 0, 255);
+    } else if (MOTOR_TRIM < 0) {
+      targetLeftSpeed = constrain(targetLeftSpeed - MOTOR_TRIM, 0, 255);
+    }
+  }
+}
+
+void stopMotorsImmediate() {
+  setMotorDirection(DIR_STOP);
+  analogWrite(MOTOR_LEFT_PWM, 0);
+  analogWrite(MOTOR_RIGHT_PWM, 0);
+  
+  currentLeftSpeed = 0;
+  currentRightSpeed = 0;
+  targetLeftSpeed = 0;
+  targetRightSpeed = 0;
+  
+  motorsStopped = true;
+}
+
+// ============================================================================
+// BATTERY MONITORING
+// ============================================================================
+void checkBattery() {
+  int rawValue = analogRead(BATTERY_PIN);
+  batteryVoltage = (rawValue / 1023.0) * 5.0 * 3.0;  // Adjust for voltage divider
+  
+  if (batteryVoltage < BATTERY_MIN_VOLTAGE && batteryVoltage > 1.0) {
+    Serial.println(F("⚠ LOW BATTERY WARNING!"));
+    // Could implement automatic speed reduction here
+  }
+}
+
+// ============================================================================
+// UTILITY FUNCTIONS
+// ============================================================================
+void resetData() {
+  data.forward = 0;
+  data.backward = 0;
+  data.left = 0;
+  data.right = 0;
+  data.speed = 0;
+  data.emergency = 0;
+  data.mode = 1;
+  data.batteryLevel = 0;
+}
+
+void printBanner() {
+  Serial.println(F("========================================"));
+  Serial.println(F(" Gesture Car RX v3.0 - FINAL EDITION"));
+  Serial.println(F("========================================"));
+}
+
+void successBlink() {
+  for (int i = 0; i < 3; i++) {
+    digitalWrite(STATUS_LED, HIGH);
+    delay(100);
+    digitalWrite(STATUS_LED, LOW);
+    delay(100);
+  }
+}
+
+void errorBlink() {
+  while (1) {
+    digitalWrite(STATUS_LED, HIGH);
+    delay(100);
+    digitalWrite(STATUS_LED, LOW);
+    delay(100);
+  }
+}
+
+void printStatus() {
+  if (validPacketCount < MIN_VALID_PACKETS) return;
+  
+  Serial.print(F("Pkts:")); Serial.print(validPacketCount);
+  Serial.print(F(" Mode:"));
+  if (data.mode == 0) Serial.print(F("BEG"));
+  else if (data.mode == 1) Serial.print(F("NRM"));
+  else Serial.print(F("ADV"));
+  
+  Serial.print(F(" Cmd:"));
+  if (data.forward) Serial.print(F("F"));
+  if (data.backward) Serial.print(F("B"));
+  if (data.left) Serial.print(F("L"));
+  if (data.right) Serial.print(F("R"));
+  if (!data.forward && !data.backward && !data.left && !data.right) Serial.print(F("-"));
+  
+  Serial.print(F(" Spd:L=")); Serial.print(currentLeftSpeed);
+  Serial.print(F(" R=")); Serial.print(currentRightSpeed);
+  
+  Serial.print(F(" Bat:R=")); Serial.print(remoteBatteryPercent);
+  Serial.print(F("% L=")); Serial.print(batteryVoltage, 1); Serial.print(F("V"));
+  
+  Serial.print(F(" Sig:")); Serial.print(millis() - lastReceiveTime);
+  Serial.println(F("ms"));
+}
+
+void printMetrics() {
+  float packetSuccess = (totalPacketCount > 0) ? 
+    (validPacketCount * 100.0 / totalPacketCount) : 0;
+  
+  Serial.println(F("========================================"));
+  Serial.print(F("⚡ Loop Rate: ")); Serial.print(loopCount / 10); Serial.println(F(" Hz"));
+  Serial.print(F("📡 Packet Success: ")); Serial.print(packetSuccess, 1); Serial.println(F("%"));
+  Serial.print(F("✓ Valid Packets: ")); Serial.println(validPacketCount);
+  Serial.print(F("✗ Failed Packets: ")); Serial.println(totalPacketCount - validPacketCount);
+  Serial.println(F("========================================"));
+  
+  loopCount = 0;
+}

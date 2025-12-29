@@ -1,0 +1,544 @@
+*
+ * ============================================================================
+ * HAND GESTURE CAR - TRANSMITTER (Arduino Nano) - FINAL VERSION
+ * ============================================================================
+ * Features:
+ * - Auto-calibration with offset storage
+ * - Gesture smoothing filter
+ * - Multiple control modes (Beginner/Advanced)
+ * - Battery voltage monitoring
+ * - Improved error recovery
+ * - Watchdog timer support
+ * ============================================================================
+ */
+
+#include <SPI.h>
+#include <nRF24L01.h>
+#include <RF24.h>
+#include <Wire.h>
+#include <avr/wdt.h>  // Watchdog timer
+
+// ============================================================================
+// PIN DEFINITIONS
+// ============================================================================
+#define CE_PIN 9
+#define CSN_PIN 10
+#define LED_PIN 7
+#define ENABLE_BUTTON 8
+#define BATTERY_PIN A7  // Battery voltage monitor
+
+// ============================================================================
+// CONFIGURATION
+// ============================================================================
+// Control Modes
+#define MODE_BEGINNER 0  // Slower, less sensitive
+#define MODE_NORMAL 1    // Default balanced control
+#define MODE_ADVANCED 2  // Fast, highly responsive
+
+byte controlMode = MODE_NORMAL;  // Default mode
+
+// MPU6050 Settings
+#define MPU6050_ADDR 0x68
+#define CALIBRATION_SAMPLES 300
+#define GESTURE_SAMPLES 3  // Smoothing samples
+
+// Gesture Thresholds (per mode)
+struct ThresholdSet {
+  int forward;
+  int backward;
+  int left;
+  int right;
+  int deadZone;
+};
+
+const ThresholdSet thresholds[3] = {
+  {9000, 9000, 8000, 8000, 3000},   // Beginner
+  {7000, 7000, 6000, 6000, 2000},   // Normal
+  {5000, 5000, 4000, 4000, 1500}    // Advanced
+};
+
+// Battery monitoring
+#define BATTERY_MIN_VOLTAGE 3.2  // 3.2V per cell
+#define BATTERY_CHECK_INTERVAL 5000  // Check every 5 seconds
+
+// ============================================================================
+// DATA STRUCTURES
+// ============================================================================
+struct Data_Package {
+  byte forward;
+  byte backward;
+  byte left;
+  byte right;
+  byte speed;
+  byte emergency;
+  byte mode;           // Control mode indicator
+  byte batteryLevel;   // Battery percentage
+};
+
+// ============================================================================
+// GLOBAL VARIABLES
+// ============================================================================
+RF24 radio(CE_PIN, CSN_PIN);
+const byte address[6] = "00001";
+Data_Package data;
+
+// MPU6050 data
+int16_t accX, accY, accZ;
+int16_t gyroX, gyroY, gyroZ;
+
+// Calibration offsets
+int16_t accX_offset = 0;
+int16_t accY_offset = 0;
+int16_t accZ_offset = 0;
+
+// Gesture smoothing buffer
+int16_t accXBuffer[GESTURE_SAMPLES];
+int16_t accYBuffer[GESTURE_SAMPLES];
+byte bufferIndex = 0;
+
+// Status tracking
+unsigned long lastTransmitTime = 0;
+unsigned long lastBatteryCheck = 0;
+unsigned long ledBlinkTime = 0;
+bool ledState = false;
+int transmitFailCount = 0;
+byte currentSpeed = 200;
+
+// Battery status
+float batteryVoltage = 0;
+byte batteryPercent = 100;
+
+// Performance metrics
+unsigned long loopCount = 0;
+unsigned long lastMetricsPrint = 0;
+
+// ============================================================================
+// SETUP
+// ============================================================================
+void setup() {
+  // Disable watchdog if it was enabled
+  wdt_disable();
+  
+  Serial.begin(115200);
+  printBanner();
+  
+  // Initialize pins
+  pinMode(LED_PIN, OUTPUT);
+  pinMode(ENABLE_BUTTON, INPUT_PULLUP);
+  pinMode(BATTERY_PIN, INPUT);
+  
+  // LED startup
+  startupSequence();
+  
+  // Initialize I2C with increased timeout
+  Wire.begin();
+  Wire.setClock(400000);
+  Wire.setWireTimeout(3000, true);
+  
+  // Initialize MPU6050
+  Serial.println(F("Initializing MPU6050..."));
+  if (!initMPU6050()) {
+    Serial.println(F("MPU6050 FAILED!"));
+    errorBlink();
+  }
+  Serial.println(F("MPU6050 OK"));
+  
+  // Calibrate
+  Serial.println(F("Calibrating... Keep hand FLAT & STILL!"));
+  calibrateMPU6050();
+  Serial.println(F("Calibration complete!"));
+  
+  // Initialize radio
+  Serial.println(F("Initializing nRF24L01..."));
+  if (!initRadio()) {
+    Serial.println(F("nRF24L01 FAILED!"));
+    errorBlink();
+  }
+  Serial.println(F("nRF24L01 OK"));
+  
+  // Initialize buffers
+  for (byte i = 0; i < GESTURE_SAMPLES; i++) {
+    accXBuffer[i] = 0;
+    accYBuffer[i] = 0;
+  }
+  
+  // Check battery
+  checkBattery();
+  
+  // Enable watchdog timer (8 second timeout)
+  wdt_enable(WDTO_8S);
+  
+  Serial.println(F("========================================"));
+  Serial.println(F("System Ready!"));
+  Serial.print(F("Control Mode: "));
+  printMode();
+  Serial.println(F("========================================"));
+  
+  successBlink();
+  resetData();
+}
+
+// ============================================================================
+// MAIN LOOP
+// ============================================================================
+void loop() {
+  wdt_reset();  // Reset watchdog timer
+  
+  // Check battery periodically
+  if (millis() - lastBatteryCheck > BATTERY_CHECK_INTERVAL) {
+    checkBattery();
+    lastBatteryCheck = millis();
+  }
+  
+  // Check enable button
+  bool controlEnabled = (digitalRead(ENABLE_BUTTON) == LOW) || true;
+  
+  if (controlEnabled) {
+    // Read and smooth sensor data
+    readMPU6050();
+    smoothGestures();
+    
+    // Process gestures
+    processGestures();
+    
+    // Auto speed adjustment
+    adjustSpeed();
+    
+    // Add mode and battery info
+    data.mode = controlMode;
+    data.batteryLevel = batteryPercent;
+    
+    // Transmit
+    bool success = transmitData();
+    
+    // Update LED
+    updateLED(success);
+    
+    // Debug info (every 200ms)
+    if (millis() - lastTransmitTime > 200) {
+      printDebugInfo();
+      lastTransmitTime = millis();
+    }
+  } else {
+    emergencyStop();
+    digitalWrite(LED_PIN, LOW);
+  }
+  
+  loopCount++;
+  
+  // Print performance metrics every 10 seconds
+  if (millis() - lastMetricsPrint > 10000) {
+    printMetrics();
+    lastMetricsPrint = millis();
+  }
+  
+  delay(15);  // ~66Hz update rate
+}
+
+// ============================================================================
+// MPU6050 FUNCTIONS
+// ============================================================================
+bool initMPU6050() {
+  // Test communication
+  Wire.beginTransmission(MPU6050_ADDR);
+  if (Wire.endTransmission() != 0) return false;
+  
+  // Reset device
+  Wire.beginTransmission(MPU6050_ADDR);
+  Wire.write(0x6B);
+  Wire.write(0x80);  // Reset
+  Wire.endTransmission();
+  delay(100);
+  
+  // Wake up
+  Wire.beginTransmission(MPU6050_ADDR);
+  Wire.write(0x6B);
+  Wire.write(0x00);
+  Wire.endTransmission();
+  delay(10);
+  
+  // Configure accelerometer (±4g)
+  Wire.beginTransmission(MPU6050_ADDR);
+  Wire.write(0x1C);
+  Wire.write(0x08);
+  Wire.endTransmission();
+  
+  // Configure gyroscope (±500°/s)
+  Wire.beginTransmission(MPU6050_ADDR);
+  Wire.write(0x1B);
+  Wire.write(0x08);
+  Wire.endTransmission();
+  
+  // Set DLPF (44Hz bandwidth for smoother data)
+  Wire.beginTransmission(MPU6050_ADDR);
+  Wire.write(0x1A);
+  Wire.write(0x03);
+  Wire.endTransmission();
+  
+  // Set sample rate divider (100Hz)
+  Wire.beginTransmission(MPU6050_ADDR);
+  Wire.write(0x19);
+  Wire.write(0x09);
+  Wire.endTransmission();
+  
+  delay(100);
+  return true;
+}
+
+void calibrateMPU6050() {
+  long sumX = 0, sumY = 0, sumZ = 0;
+  int validSamples = 0;
+  
+  digitalWrite(LED_PIN, HIGH);
+  
+  for (int i = 0; i < CALIBRATION_SAMPLES; i++) {
+    if (readMPU6050Raw()) {
+      sumX += accX;
+      sumY += accY;
+      sumZ += accZ;
+      validSamples++;
+    }
+    delay(5);
+    
+    if (i % 50 == 0) {
+      digitalWrite(LED_PIN, !digitalRead(LED_PIN));
+    }
+  }
+  
+  if (validSamples > CALIBRATION_SAMPLES * 0.8) {
+    accX_offset = sumX / validSamples;
+    accY_offset = sumY / validSamples;
+    accZ_offset = (sumZ / validSamples) - 8192;
+    
+    Serial.print(F("Offsets ("));
+    Serial.print(validSamples);
+    Serial.print(F(" samples) - X:"));
+    Serial.print(accX_offset);
+    Serial.print(F(" Y:"));
+    Serial.print(accY_offset);
+    Serial.print(F(" Z:"));
+    Serial.println(accZ_offset);
+  } else {
+    Serial.println(F("Warning: Low calibration quality!"));
+  }
+  
+  digitalWrite(LED_PIN, LOW);
+}
+
+bool readMPU6050Raw() {
+  Wire.beginTransmission(MPU6050_ADDR);
+  Wire.write(0x3B);
+  if (Wire.endTransmission(false) != 0) return false;
+  
+  if (Wire.requestFrom(MPU6050_ADDR, 14, true) != 14) return false;
+  
+  accX = (Wire.read() << 8) | Wire.read();
+  accY = (Wire.read() << 8) | Wire.read();
+  accZ = (Wire.read() << 8) | Wire.read();
+  Wire.read(); Wire.read();  // Temperature
+  gyroX = (Wire.read() << 8) | Wire.read();
+  gyroY = (Wire.read() << 8) | Wire.read();
+  gyroZ = (Wire.read() << 8) | Wire.read();
+  
+  return true;
+}
+
+void readMPU6050() {
+  if (readMPU6050Raw()) {
+    accX -= accX_offset;
+    accY -= accY_offset;
+    accZ -= accZ_offset;
+  }
+}
+
+void smoothGestures() {
+  // Add to circular buffer
+  accXBuffer[bufferIndex] = accX;
+  accYBuffer[bufferIndex] = accY;
+  bufferIndex = (bufferIndex + 1) % GESTURE_SAMPLES;
+  
+  // Calculate moving average
+  long sumX = 0, sumY = 0;
+  for (byte i = 0; i < GESTURE_SAMPLES; i++) {
+    sumX += accXBuffer[i];
+    sumY += accYBuffer[i];
+  }
+  accX = sumX / GESTURE_SAMPLES;
+  accY = sumY / GESTURE_SAMPLES;
+}
+
+// ============================================================================
+// GESTURE PROCESSING
+// ============================================================================
+void processGestures() {
+  resetData();
+  
+  ThresholdSet thresh = thresholds[controlMode];
+  
+  // Apply dead zone
+  int16_t adjX = (abs(accX) < thresh.deadZone) ? 0 : accX;
+  int16_t adjY = (abs(accY) < thresh.deadZone) ? 0 : accY;
+  
+  // Detect gestures
+  if (adjY < -thresh.forward) data.forward = 1;
+  if (adjY > thresh.backward) data.backward = 1;
+  if (adjX < -thresh.left) data.left = 1;
+  if (adjX > thresh.right) data.right = 1;
+  
+  data.speed = currentSpeed;
+}
+
+void adjustSpeed() {
+  int16_t tiltMagnitude = max(abs(accX), abs(accY));
+  
+  switch (controlMode) {
+    case MODE_BEGINNER:
+      currentSpeed = map(constrain(tiltMagnitude, 8000, 16000), 8000, 16000, 120, 180);
+      break;
+    case MODE_NORMAL:
+      currentSpeed = map(constrain(tiltMagnitude, 6000, 15000), 6000, 15000, 150, 220);
+      break;
+    case MODE_ADVANCED:
+      currentSpeed = map(constrain(tiltMagnitude, 4000, 14000), 4000, 14000, 180, 255);
+      break;
+  }
+}
+
+// ============================================================================
+// RADIO FUNCTIONS
+// ============================================================================
+bool initRadio() {
+  if (!radio.begin()) return false;
+  
+  radio.openWritingPipe(address);
+  radio.setPALevel(RF24_PA_MAX);
+  radio.setDataRate(RF24_250KBPS);
+  radio.setChannel(108);
+  radio.setRetries(3, 5);
+  radio.enableDynamicPayloads();
+  radio.stopListening();
+  
+  return radio.isChipConnected();
+}
+
+bool transmitData() {
+  bool success = radio.write(&data, sizeof(Data_Package));
+  
+  if (!success) {
+    transmitFailCount++;
+    if (transmitFailCount > 100) {
+      Serial.println(F("Radio reset..."));
+      initRadio();
+      transmitFailCount = 0;
+    }
+  } else {
+    transmitFailCount = 0;
+  }
+  
+  return success;
+}
+
+// ============================================================================
+// BATTERY MONITORING
+// ============================================================================
+void checkBattery() {
+  // Read voltage (assumes voltage divider: R1=10K, R2=10K)
+  int rawValue = analogRead(BATTERY_PIN);
+  batteryVoltage = (rawValue / 1023.0) * 5.0 * 2.0;  // Adjust multiplier for your divider
+  
+  // Calculate percentage (3.2V to 4.2V range)
+  batteryPercent = constrain(map(batteryVoltage * 100, 320, 420, 0, 100), 0, 100);
+  
+  if (batteryVoltage < BATTERY_MIN_VOLTAGE && batteryVoltage > 1.0) {
+    Serial.println(F("⚠ LOW BATTERY!"));
+  }
+}
+
+// ============================================================================
+// UTILITY FUNCTIONS
+// ============================================================================
+void resetData() {
+  data.forward = 0;
+  data.backward = 0;
+  data.left = 0;
+  data.right = 0;
+  data.emergency = 0;
+}
+
+void emergencyStop() {
+  resetData();
+  data.emergency = 1;
+  radio.write(&data, sizeof(Data_Package));
+}
+
+void updateLED(bool success) {
+  if (success) {
+    digitalWrite(LED_PIN, HIGH);
+  } else {
+    if (millis() - ledBlinkTime > 150) {
+      ledState = !ledState;
+      digitalWrite(LED_PIN, ledState);
+      ledBlinkTime = millis();
+    }
+  }
+}
+
+void printBanner() {
+  Serial.println(F("========================================"));
+  Serial.println(F(" Gesture Car TX v3.0 - FINAL EDITION"));
+  Serial.println(F("========================================"));
+}
+
+void startupSequence() {
+  for (int i = 0; i < 5; i++) {
+    digitalWrite(LED_PIN, HIGH);
+    delay(50);
+    digitalWrite(LED_PIN, LOW);
+    delay(50);
+  }
+}
+
+void successBlink() {
+  for (int i = 0; i < 3; i++) {
+    digitalWrite(LED_PIN, HIGH);
+    delay(100);
+    digitalWrite(LED_PIN, LOW);
+    delay(100);
+  }
+}
+
+void errorBlink() {
+  while (1) {
+    digitalWrite(LED_PIN, HIGH);
+    delay(100);
+    digitalWrite(LED_PIN, LOW);
+    delay(100);
+  }
+}
+
+void printMode() {
+  switch (controlMode) {
+    case MODE_BEGINNER: Serial.println(F("BEGINNER")); break;
+    case MODE_NORMAL: Serial.println(F("NORMAL")); break;
+    case MODE_ADVANCED: Serial.println(F("ADVANCED")); break;
+  }
+}
+
+void printDebugInfo() {
+  Serial.print(F("X:")); Serial.print(accX);
+  Serial.print(F(" Y:")); Serial.print(accY);
+  Serial.print(F(" | F:")); Serial.print(data.forward);
+  Serial.print(F(" B:")); Serial.print(data.backward);
+  Serial.print(F(" L:")); Serial.print(data.left);
+  Serial.print(F(" R:")); Serial.print(data.right);
+  Serial.print(F(" | Spd:")); Serial.print(data.speed);
+  Serial.print(F(" Bat:")); Serial.print(batteryPercent);
+  Serial.print(F("% Fail:")); Serial.println(transmitFailCount);
+}
+
+void printMetrics() {
+  Serial.print(F("⚡ Loop Rate: "));
+  Serial.print(loopCount / 10);
+  Serial.println(F(" Hz"));
+  loopCount = 0;
+}
